@@ -1,0 +1,107 @@
+# Reading Time Prediction Using Language Model Signals
+
+## NLP8504 Mini-Project Report — Option 2
+
+### 1. Introduction
+
+This project investigates how internal signals from the BabyLLaMA-100M language model (Llama architecture, trained on 100M words) predict human reading times on the OneStop eye-tracking corpus. We implement four tasks of increasing complexity: computing surprisal (Task 1), exploring entropy-based alternatives (Task 2), correcting a mathematical flaw in word probability computation (Task 3), and proposing a novel hidden-state-based metric (Task 4).
+
+All metrics are evaluated using 5-fold cross-validated delta log-likelihood, which measures how much each metric improves reading time prediction beyond baseline features (word length, word frequency, and their lag-1 counterparts). Higher values indicate stronger predictive contribution.
+
+### 2. Task 1: Surprisal-Based Reading Time Modeling
+
+**Method.** For each word in each stimulus passage, we compute surprisal as the negative log-probability assigned by BabyLLaMA:
+
+$$\text{surprisal}(w_t) = -\log p(w_t | w_{<t})$$
+
+Since BabyLLaMA operates on subword tokens, word-level surprisal is the sum of subword surprisals, justified by the chain rule of probability:
+
+$$-\log p(w_t | w_{<t}) = \sum_{i=1}^{|s^w|} -\log p(s_i | w_{<t}, s_{<i})$$
+
+We prepend the BOS token before each passage and run a single forward pass. The subword-to-word alignment uses the GPT-2-style `Ġ` prefix to detect word boundaries, with a character-offset fallback for edge cases.
+
+**Results.** BabyLLaMA surprisal achieves delta_llf = 0.0229, compared to the pre-computed GPT-2 baseline of 0.0410. The lower performance is expected: BabyLLaMA has 100M parameters versus GPT-2's 1.5B, and was trained on a developmentally-constrained 100M-word corpus.
+
+### 3. Task 2: Beyond Surprisal — Entropy Metrics
+
+**Method.** While surprisal measures *reactive* surprise at a specific word, contextual entropy measures *anticipatory* uncertainty about what word comes next. We compute two variants at each subword position:
+
+- **Shannon entropy:** $H = -\sum_{w \in V} p(w|w_{<t}) \log p(w|w_{<t})$
+- **Renyi entropy** ($\alpha = 0.5$): $H_{0.5} = \frac{1}{1-0.5} \log \sum_{w \in V} p(w|w_{<t})^{0.5} = 2 \log \sum_{w \in V} \sqrt{p(w|w_{<t})}$
+
+where $V$ is the subword vocabulary. Word-level entropy is the sum of subword entropies, justified by the chain rule of entropy: $H(W_t | W_{<t}) = \sum_i H(S_i | W_{<t}, S_{<i})$.
+
+**Results.**
+
+| Metric | Delta LLF |
+|--------|-----------|
+| Shannon Entropy | 0.0062 |
+| Renyi Entropy (a=0.5) | 0.0030 |
+
+Both entropy metrics contribute positively but are weaker predictors than surprisal. This suggests that for BabyLLaMA, reactive surprise at the actual word is more informative about reading time than anticipatory uncertainty about the upcoming word. This contrasts with findings in Pimentel et al. (2023), who reported substantial entropy effects using larger models — the discrepancy may reflect BabyLLaMA's less calibrated next-token distributions.
+
+### 4. Task 3: Correcting Surprisal Computation
+
+**Problem.** Standard subword-to-word probability aggregation is mathematically flawed for tokenizers that use beginning-of-word (BOW) markers like `Ġ`. The leading whitespace implicitly encodes word boundaries but provides no explicit end-of-word signal. This causes word probabilities to sum to greater than one, violating the axiom $P(\Omega) = 1$, and leads to misallocated surprisal values between consecutive words (Oh and Schuler, 2024).
+
+**Method.** Following Equation 5 of Oh and Schuler (2024), we apply a correction factor that properly accounts for the trailing whitespace probability:
+
+$$p'(w_t|w_{<t}) = p(w_t|w_{<t}) \cdot \frac{\sum_{w \in V_B} p(w|w_t)}{\sum_{w \in V_B} p(w|w_{t-1})}$$
+
+where $V_B$ is the set of vocabulary tokens that begin with the BOW marker `Ġ` (plus the EOS token). In practice, this is implemented as an additive correction to per-subword surprisals before aggregation: subtracting $-\log P(V_B | \text{before word})$ at each word's first subword and adding $-\log P(V_B | \text{after word})$ at each word's last subword. Since the full softmax distribution is already computed for the entropy metrics, the BOW probability is obtained as a simple masked sum at negligible additional cost.
+
+**Results.**
+
+| Metric | Delta LLF |
+|--------|-----------|
+| Uncorrected Surprisal | 0.0229 |
+| Corrected Surprisal | 0.0231 |
+
+The correction yields a small improvement (+0.0002), indicating that the whitespace confound has a measurable but minor effect for BabyLLaMA on this dataset.
+
+### 5. Task 4: Hidden State Update Magnitude
+
+**Motivation.** Surprisal and entropy operate in probability space. We hypothesize that the model's hidden representations capture a complementary signal: the magnitude of representational reorganization required to integrate each new word. Words demanding greater representational change correspond to higher cognitive processing load (integration cost).
+
+**Method.** For each word, we extract the final-layer hidden state at the last subword position and compute the L2 norm of the difference with the previous word's final hidden state:
+
+$$\text{hidden\_delta}(w_t) = \|h_t^L - h_{t-1}^L\|_2$$
+
+where $h_t^L$ is the hidden state at the last subword of word $t$ in the final transformer layer (layer 16, dimension 512). The first word receives a delta of 0.
+
+This metric satisfies all Task 4 constraints: it is derived entirely from the LM (no reading time data, no syntactic annotation), and constitutes a single independent variable.
+
+**Related work.** Oh and Schuler (2022) measured distances between attention distributions across timesteps. Our metric captures a fundamentally different signal: the total representational change including MLP processing, not just retrieval pattern changes. It is conceptually related to Futrell et al.'s (2020) information locality, but operates in the richer hidden-state space rather than probability space.
+
+**Results.** Hidden state delta achieves delta_llf = 0.0069, outperforming both entropy metrics. While weaker than surprisal, this demonstrates that representational integration cost carries reading-time signal that is independent of word length and frequency.
+
+### 6. Summary of Results
+
+| Metric | Task | Delta LLF |
+|--------|------|-----------|
+| GPT-2 Surprisal (reference) | — | 0.0410 |
+| BabyLLaMA Surprisal (corrected) | 3 | 0.0231 |
+| BabyLLaMA Surprisal | 1 | 0.0229 |
+| Hidden State Update Magnitude | 4 | 0.0069 |
+| Shannon Entropy | 2 | 0.0062 |
+| Renyi Entropy (a=0.5) | 2 | 0.0030 |
+
+All metrics contribute positively to reading time prediction. The gap between GPT-2 and BabyLLaMA surprisal likely reflects the 15x parameter difference and GPT-2's much larger training corpus.
+
+### 7. Implementation Details
+
+- **Model:** `babylm/babyllama-100m-2024` (Llama architecture, 16 layers, hidden dim 512, GPT2Tokenizer with vocab size 16,000)
+- **Data:** OneStop reading time corpus (37,259 word-level observations across 341 passages)
+- **Target:** RT_N1 (total reading time, normal reading, first pass)
+- **Evaluation:** Official 5-fold cross-validation splits (by document ID), delta log-likelihood averaged across folds
+- **Baseline features:** word_length, wordfreq_frequency, prev_word_length, prev_wordfreq_frequency
+- **Efficiency:** All four tasks' metrics are extracted from a single forward pass per stimulus (surprisal, entropy, BOW fix, and hidden states all from one `model()` call with `output_hidden_states=True`)
+
+### References
+
+- Oh, B.-D. and Schuler, W. (2024). Leading Whitespaces of Language Models' Subword Vocabulary Pose a Confound for Calculating Word Probabilities. *EMNLP 2024*.
+- Pimentel, T. and Meister, C. (2024). How to Compute the Probability of a Word. *EMNLP 2024*.
+- Pimentel, T., Meister, C., Wilcox, E.G., Levy, R., and Cotterell, R. (2023). On the Effect of Anticipation on Reading Times. *TACL*, 11.
+- Oh, B.-D. and Schuler, W. (2022). Entropy- and Distance-Based Predictors From GPT-2 Attention Patterns. *ACL Workshop on Cognitive Modeling*.
+- Futrell, R., Gibson, E., and Levy, R.P. (2020). Lossy-Context Surprisal: An Information-Theoretic Model of Memory Effects in Sentence Processing. *Cognitive Science*, 44(3).
+- Levy, R. (2008). Expectation-Based Syntactic Comprehension. *Cognition*, 106(3).
