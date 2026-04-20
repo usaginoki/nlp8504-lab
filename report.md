@@ -42,22 +42,30 @@ Both entropy metrics contribute positively but are weaker predictors than surpri
 
 ### 4. Task 3: Correcting Surprisal Computation
 
-**Problem.** Standard subword-to-word probability aggregation is mathematically flawed for tokenizers that use beginning-of-word (BOW) markers like `Ġ`. The leading whitespace implicitly encodes word boundaries but provides no explicit end-of-word signal. This causes word probabilities to sum to greater than one, violating the axiom $P(\Omega) = 1$, and leads to misallocated surprisal values between consecutive words (Oh and Schuler, 2024).
+**Problem.** Standard subword-to-word probability aggregation is mathematically flawed for tokenizers that use beginning-of-word (BOW) markers like `Ġ`. The leading whitespace implicitly encodes word boundaries but provides no explicit end-of-word signal. Under the naive computation, $P(Ġcat | \text{The})$ lumps together probability mass for "cat", "catalog", "catnip", etc.; as a consequence, word probabilities sum to greater than one, violating the axiom $P(\Omega) = 1$, and surprisal values are misallocated between consecutive words (Oh and Schuler, 2024).
 
-**Method.** Following Equation 5 of Oh and Schuler (2024), we apply a correction factor that properly accounts for the trailing whitespace probability:
+**Method.** Following Equation 5 of Oh and Schuler (2024), we apply a correction factor that accounts for trailing-whitespace probability mass:
 
-$$p'(w_t|w_{<t}) = p(w_t|w_{<t}) \cdot \frac{\sum_{w \in V_B} p(w|w_t)}{\sum_{w \in V_B} p(w|w_{t-1})}$$
+$$p'(w_t|w_{<t}) = p(w_t|w_{<t}) \cdot \frac{\sum_{w \in V_B} p(w|w_{\le t})}{\sum_{w \in V_B} p(w|w_{<t})}$$
 
-where $V_B$ is the set of vocabulary tokens that begin with the BOW marker `Ġ` (plus the EOS token). In practice, this is implemented as an additive correction to per-subword surprisals before aggregation: subtracting $-\log P(V_B | \text{before word})$ at each word's first subword and adding $-\log P(V_B | \text{after word})$ at each word's last subword. Since the full softmax distribution is already computed for the entropy metrics, the BOW probability is obtained as a simple masked sum at negligible additional cost.
+where $V_B$ is the set of vocabulary tokens starting with `Ġ` (plus the EOS token). In practice, this is an additive correction to per-subword surprisals before aggregation: subtract $\text{bow\_fix} = -\log P(V_B | \text{before word})$ at the first subword of each word, and add $\text{eow\_fix} = -\log P(V_B | \text{after word})$ at the last subword. Because the full softmax distribution is already computed for entropy, both are obtained as simple masked sums at negligible additional cost.
+
+**First-word correction.** The formula above assumes each word starts with a $V_B$ token. This holds for interior words (each begins with a `Ġ`-prefixed subword) but fails for the first word of a passage: the first token after BOS never has a `Ġ` prefix — it's a $V_I$ token (no word-boundary marker). Following Pimentel and Meister (2024), we handle this case with a separate correction:
+
+$$\text{bos\_fix} = -\log P(V_I \cup \{\text{EOS}\} \mid \text{BOS})$$
+
+For the first word of each passage, we subtract $\text{bos\_fix}$ in place of $\text{bow\_fix}$. For BabyLLaMA this term has substantial magnitude (≈1.2 nats on average, since $P(V_I | \text{BOS}) \approx 0.29$), making the first-word treatment materially different from the interior-word treatment.
 
 **Results.**
 
 | Metric | Delta LLF |
 |--------|-----------|
-| Uncorrected Surprisal | 0.0229 |
-| Corrected Surprisal | 0.0231 |
+| Uncorrected surprisal | 0.0229 |
+| Corrected surprisal (proper, with bos_fix) | 0.0226 |
 
-The correction yields a small improvement (+0.0002), indicating that the whitespace confound has a measurable but minor effect for BabyLLaMA on this dataset.
+The proper correction *slightly reduces* predictive power (−0.0003 delta_llf), not improves it. This counterintuitive result reflects that the correction is about **mathematical correctness**, not necessarily empirical prediction gains. We confirmed the direction by comparing against a naive implementation that skipped first-word correction entirely: that approximation reported delta_llf = 0.0231, higher than either the uncorrected or properly-corrected version.
+
+The reason the approximation appeared to help: first words of a passage have elevated reading times (readers orient, have no prior context). Skipping their correction left their surprisal values inflated, which *accidentally* correlated with the high first-word RTs. The proper `bos_fix` subtracts ~1.2 nats from first-word surprisal, removing this spurious alignment. Oh and Schuler (2024) emphasize that their correction is intended to produce valid probability distributions rather than improve benchmarks, and note that study conclusions generally do not change after applying it. Our empirical result is consistent with that framing.
 
 ### 5. Task 4: Hidden State Update Magnitude
 
@@ -105,13 +113,13 @@ Best context size per metric is **bolded**.
 | Metric | Task | Best Delta LLF | Setting |
 |--------|------|----------------|---------|
 | GPT-2 Surprisal (reference) | — | 0.0410 | Full context |
-| BabyLLaMA Surprisal (corrected) | 3 | 0.0231 | Full context |
 | BabyLLaMA Surprisal | 1 | 0.0229 | Full context |
+| BabyLLaMA Surprisal (corrected) | 3 | 0.0226 | Full context |
 | Hidden State Update Magnitude | 4 | **0.0114** | **Ctx=20 (context-limited)** |
 | Shannon Entropy | 2 | **0.0095** | **Ctx=20 (context-limited)** |
 | Renyi Entropy (a=0.5) | 2 | **0.0039** | **Ctx=20 (context-limited)** |
 
-All metrics contribute positively to reading time prediction. The context limitation experiment shows that for entropy-based and hidden-state-based metrics, restricting the model's context window improves predictive power by 40-65%, while surprisal continues to benefit from full context. The gap between GPT-2 and BabyLLaMA surprisal likely reflects the 15x parameter difference and GPT-2's much larger training corpus.
+All metrics contribute positively to reading time prediction. The context limitation experiment shows that for entropy-based and hidden-state-based metrics, restricting the model's context window improves predictive power by 40-65%, while surprisal continues to benefit from full context. The Oh–Schuler correction slightly reduces delta_llf — a result we interpret as the correction removing a spurious first-word alignment rather than a true predictive signal. The gap between GPT-2 and BabyLLaMA surprisal likely reflects the 15× parameter difference and GPT-2's much larger training corpus.
 
 ### 8. Implementation Details
 
