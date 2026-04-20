@@ -16,4 +16,5 @@ dependencies = [
     "tqdm",
     "ipykernel",
     "nbformat>=5.10.4",
+    "seaborn>=0.13.2",
 ]
